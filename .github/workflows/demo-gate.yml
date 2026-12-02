@@ -1,0 +1,91 @@
+# Demo gate (generic, written for this test). Same trigger, concurrency and merge logic as the proposed change:
+# PR events run checks; an approval runs again; only an approved PR merges once reviews are required.
+name: Demo gate
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled]
+    branches: [staging]
+  pull_request_review:
+    types: [submitted]
+
+concurrency:
+  group: demo-gate-${{ github.event.pull_request.number }}-${{ github.event.pull_request.state }}${{ (github.event_name == 'pull_request_review' && github.event.review.state != 'approved') && format('-review-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    if: ${{ github.event.pull_request.state == 'open' && !github.event.pull_request.draft && (github.event_name == 'pull_request' || (github.event.review.state == 'approved' && github.event.pull_request.base.ref == 'staging')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "event=${{ github.event_name }} review=${{ github.event.review.state }}"
+
+  tests:
+    needs: policy
+    runs-on: ubuntu-latest
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - run: sleep 45 # stands in for the real test suite, long enough to overlap with other events
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+  merge:
+    needs: [policy, tests]
+    if: ${{ !cancelled() && needs.policy.result == 'success' && needs.tests.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: staging
+          fetch-depth: 0
+      - id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          TESTED: ${{ needs.tests.outputs.tree }}
+        run: |
+          pr=$(gh pr view "$PR" --json state,headRefOid,isDraft --jq '"\(.state) \(.headRefOid) draft=\(.isDraft)"')
+          if [[ $pr == MERGED* ]]; then
+            echo "::notice::This PR has already merged."
+            exit 0
+          fi
+          if [[ $pr != "OPEN $HEAD draft=false" ]]; then
+            echo "::error::The PR changed while the gate ran (now $pr)."
+            exit 1
+          fi
+          decision=$(gh pr view "$PR" --json reviewDecision --jq '.reviewDecision // ""')
+          echo "reviewDecision=[$decision]"
+          if [[ $decision == REVIEW_REQUIRED || $decision == CHANGES_REQUESTED ]]; then
+            echo "::notice::Checks passed, but the PR isn't approved ($decision). Approving it runs the gate again and merges."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch -q --no-tags origin "$HEAD"
+          git merge -q --no-ff -m "Merge PR #$PR" "$HEAD"
+          [[ $(git rev-parse 'HEAD^{tree}') == "$TESTED" ]] || { echo "::error::staging moved"; exit 1; }
+          sleep 20 # widens the window in which a review could arrive mid-merge
+          git push -q origin HEAD:refs/heads/staging
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: merge
+    if: ${{ !cancelled() && needs.merge.result == 'success' && needs.merge.outputs.merged == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          sleep 30
+          echo "DEMO-DEPLOY pr=${{ github.event.pull_request.number }} event=${{ github.event_name }}"
