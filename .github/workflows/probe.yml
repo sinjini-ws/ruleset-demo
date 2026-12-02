@@ -1,0 +1,9 @@
+name: probe
+on:
+  pull_request:
+    branches: [staging]
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
